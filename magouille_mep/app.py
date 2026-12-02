@@ -1,18 +1,21 @@
 """Fenêtre principale de Magouille met en page."""
 import os, sys, json, base64, time, re
 from PySide6.QtWidgets import (QApplication, QMainWindow, QScrollArea, QDockWidget, QTabWidget, QToolBar, QLabel, QFileDialog,
-                               QMessageBox, QWidget, QStyleFactory, QProgressDialog)
+                               QMessageBox, QWidget, QStyleFactory, QProgressDialog, QCheckBox, QGridLayout)
 from PySide6.QtGui import QDesktopServices, QAction, QActionGroup, QIcon, QPixmap, QPainter, QColor, QPen, QImage, QKeySequence, QPalette, QFont, QPolygonF
-from PySide6.QtCore import Qt, QTimer, QStandardPaths, QBuffer, QByteArray, QIODevice, QPointF, QRectF, QUrl
-from . import APP_NAME, __version__, fonts
+from PySide6.QtCore import Qt, QTimer, QStandardPaths, QBuffer, QByteArray, QIODevice, QPointF, QRectF, QUrl, QSettings
+from . import APP_NAME, __version__, fonts, spell
 from .model import Doc, new_doc, example_doc, placement_key, uid, r2, MM
 from .render import Renderer
 from .canvas import Canvas, PX_MM, clamp
-from .panels import PagesPanel, PropsPanel, StylesPanel, SwatchesPanel, CheckPanel
+from .panels import PagesPanel, PropsPanel, StylesPanel, SwatchesPanel, CheckPanel, LayersPanel
 from .editor import StoryEditor
 from .pagetext import PageText
 from .render import item_bounds
-from .dialogs import Welcome, SetupDialog, ExportDialog, HelpDialog
+from .dialogs import Welcome, SetupDialog, ExportDialog, HelpDialog, GridDialog
+from .rulers import Ruler, Corner
+from .colorwidget import ColorTools
+from .model import para_chars, chars_para
 
 TOOL_HINT = {"select": "Sélection : clique pour choisir, glisse pour déplacer", "text": "Texte : trace un bloc, ou clique dans un bloc pour écrire",
              "image": "Image : trace un bloc puis choisis une image", "rect": "Rectangle : trace la forme", "ellipse": "Ellipse : trace la forme"}
@@ -54,15 +57,34 @@ class MainWindow(QMainWindow):
         self.undo_stack, self.redo_stack, self._merge = [], [], (None, 0)
         self.path, self.dirty, self.editing, self._edsnap = None, False, None, None
         self.page_text = None
+        self.active_layer = None
+        self.sel_guide = None
+        self.fs_target, self.fs_mode, self.fs_last = "fill", "box", "noir"
+        self.def_fill, self.def_stroke = "gris", None     # pour les nouveaux rectangles et ellipses
+        st = QSettings("Magouille", "Magouille met en page")
+        self.show_rulers = st.value("vue/regles", True, type=bool)
+        self.show_guides = st.value("vue/reperes", True, type=bool)
+        self.show_baseline = st.value("vue/ligne_de_base", False, type=bool)
+        self.show_docgrid = st.value("vue/grille", False, type=bool)
+        self.snap_grid = st.value("vue/aimanter_grille", True, type=bool)
         # centre
         self.canvas = Canvas(self)
         self.scroll = QScrollArea(); self.scroll.setWidget(self.canvas); self.scroll.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.scroll.setStyleSheet("QScrollArea{background:#ecebe7;border:0}")
-        self.setCentralWidget(self.scroll)
+        self.hruler, self.vruler, self.corner = Ruler(self, True), Ruler(self, False), Corner()
+        central = QWidget(); gl = QGridLayout(central); gl.setContentsMargins(0, 0, 0, 0); gl.setSpacing(0)
+        gl.addWidget(self.corner, 0, 0); gl.addWidget(self.hruler, 0, 1); gl.addWidget(self.vruler, 1, 0); gl.addWidget(self.scroll, 1, 1)
+        self.setCentralWidget(central)
+        for sb in (self.scroll.horizontalScrollBar(), self.scroll.verticalScrollBar()):
+            sb.valueChanged.connect(self.update_rulers)
+        self._apply_rulers()
         # panneaux
         self.pages = PagesPanel(self)
         dl = QDockWidget("Pages", self); dl.setWidget(self.pages); dl.setFeatures(QDockWidget.DockWidgetMovable); dl.setMinimumWidth(200)
         self.addDockWidget(Qt.LeftDockWidgetArea, dl)
+        self.layers = LayersPanel(self)
+        dc = QDockWidget("Calques", self); dc.setWidget(self.layers); dc.setFeatures(QDockWidget.DockWidgetMovable)
+        self.addDockWidget(Qt.LeftDockWidgetArea, dc); self.splitDockWidget(dl, dc, Qt.Vertical)
         self.tabs = QTabWidget()
         self.props, self.styles, self.swatches, self.check = PropsPanel(self), StylesPanel(self), SwatchesPanel(self), CheckPanel(self)
         for w, n in [(self.props, "Propriétés"), (self.styles, "Styles"), (self.swatches, "Nuancier"), (self.check, "Contrôle")]:
@@ -114,16 +136,33 @@ class MainWindow(QMainWindow):
         for a in (self.a_undo, self.a_redo, None, self.a_dup, self.a_all):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("Affichage")
-        for a in (self.a_prev, None, self.a_zin, self.a_zout, self.a_fit):
+        self.a_spell = QAction("Correcteur orthographique", self); self.a_spell.setCheckable(True); self.a_spell.setChecked(spell.enabled())
+        self.a_spell.toggled.connect(self.set_spell)
+        self.a_rulers = A("Règles", lambda on: self.set_view("rulers", on), "Ctrl+R", None, True)
+        self.a_guides = A("Repères", lambda on: self.set_view("guides", on), "Ctrl+;", None, True)
+        self.a_base = A("Grille de ligne de base", lambda on: self.set_view("baseline", on), "Ctrl+Alt+'", None, True)
+        self.a_grid = A("Grille du document", lambda on: self.set_view("docgrid", on), "Ctrl+'", None, True)
+        self.a_snapg = A("Aimanter sur la grille", lambda on: self.set_view("snapgrid", on), "Ctrl+Shift+'", None, True)
+        for a, v in ((self.a_rulers, self.show_rulers), (self.a_guides, self.show_guides), (self.a_base, self.show_baseline),
+                     (self.a_grid, self.show_docgrid), (self.a_snapg, self.snap_grid)):
+            a.setChecked(v)
+        self.a_gridset = A("Réglages des grilles…", self.grid_dialog)
+        self.a_clearg = A("Supprimer les repères de la page", self.clear_guides)
+        for a in (self.a_prev, self.a_spell, None, self.a_rulers, self.a_guides, self.a_base, self.a_grid, self.a_snapg, self.a_gridset, self.a_clearg,
+                  None, self.a_zin, self.a_zout, self.a_fit):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("Aide"); m.addAction(self.a_help)
         m.addAction(A("Soutenir le projet ☕", lambda: QDesktopServices.openUrl(QUrl("https://ko-fi.com/annatabutiaux"))))
-        m.addAction(A("À propos", lambda: QMessageBox.about(self, APP_NAME, f"<b>{APP_NAME}</b> {__version__}<br>Petit logiciel de mise en page libre (licence MIT).<br>Polices : SIL Open Font License.<br><br>Il est et restera gratuit. Si tu veux m'offrir un café : <a href='https://ko-fi.com/annatabutiaux'>ko-fi.com/annatabutiaux</a>")))
+        m.addAction(A("À propos", lambda: QMessageBox.about(self, APP_NAME, f"<b>{APP_NAME}</b> {__version__}<br>Petit logiciel de mise en page libre (licence MIT).<br>Polices : SIL Open Font License.<br>Dictionnaire français : pyspellchecker (licence MIT).<br><br>Il est et restera gratuit. Si tu veux m'offrir un café : <a href='https://ko-fi.com/annatabutiaux'>ko-fi.com/annatabutiaux</a>")))
         tb = QToolBar("Fichier"); tb.setMovable(False); tb.setToolButtonStyle(Qt.ToolButtonTextOnly); self.addToolBar(tb)
         for a in (self.a_new, self.a_open, self.a_save, None, self.a_setup, self.a_export, None, self.a_undo, self.a_redo, None, self.a_prev, self.a_zout):
             tb.addSeparator() if a is None else tb.addAction(a)
         self.zoom_lbl = QLabel("100 %"); self.zoom_lbl.setMinimumWidth(50); self.zoom_lbl.setAlignment(Qt.AlignCenter); tb.addWidget(self.zoom_lbl)
-        tb.addAction(self.a_zin); tb.addAction(self.a_fit); tb.addSeparator(); tb.addAction(self.a_help)
+        tb.addAction(self.a_zin); tb.addAction(self.a_fit); tb.addSeparator()
+        self.cb_spell = QCheckBox("Orthographe"); self.cb_spell.setChecked(spell.enabled())
+        self.cb_spell.setToolTip("Souligne en rouge les mots inconnus (français). Clic droit sur un mot souligné pour les suggestions.\nRien n'apparaît dans le PDF.")
+        self.cb_spell.setStyleSheet("QCheckBox{padding:0 8px}"); self.cb_spell.toggled.connect(self.set_spell)
+        tb.addWidget(self.cb_spell); tb.addSeparator(); tb.addAction(self.a_help)
         w = tb.widgetForAction(self.a_export)
         if w: w.setStyleSheet("background:#d2462e;color:white;border-radius:5px;padding:3px 10px")
         tt = QToolBar("Outils"); tt.setMovable(False); tt.setIconSize(tt.iconSize() * 1.1); self.addToolBar(Qt.LeftToolBarArea, tt)
@@ -131,6 +170,8 @@ class MainWindow(QMainWindow):
         for k, n, key in [("select", "Sélection", "V"), ("text", "Bloc texte", "T"), ("image", "Bloc image", "F"), ("rect", "Rectangle", "M"), ("ellipse", "Ellipse", "L")]:
             a = QAction(tool_icon(k), f"{n} ({key})", self); a.setCheckable(True); a.triggered.connect(lambda _=0, k=k: self.set_tool(k))
             grp.addAction(a); tt.addAction(a); self.tool_actions[k] = a
+        tt.addSeparator()
+        self.colortools = ColorTools(self); tt.addWidget(self.colortools)
 
     # ------------------------------------------------------------ rafraîchissement
     def refresh(self, reflow=True):
@@ -142,10 +183,13 @@ class MainWindow(QMainWindow):
         self.canvas.resize_board()
         self.refresh_panels()
         self.pages.refresh()
+        self.layers.refresh()
+        self.update_rulers()
         self.update_title()
 
     def refresh_panels(self):
         self.props.refresh()
+        if hasattr(self, "colortools"): self.colortools.refresh()
         i = self.tabs.currentIndex()
         if i == 1: self.styles.refresh()
         if i == 2: self.swatches.refresh()
@@ -210,8 +254,11 @@ class MainWindow(QMainWindow):
             if not ids or any(i not in frames for i in ids):
                 self.end_page_text()
         self.sel = list(ids); self.canvas.update()
+        if ids: self.sel_guide = None
         if self.tabs.currentIndex() != 0 and ids and self.tabs.currentIndex() != 3: self.tabs.setCurrentIndex(0)
         self.props.refresh()
+        self.layers.refresh()
+        self.colortools.refresh()
 
     def select_all(self):
         if self.page_text:
@@ -221,7 +268,260 @@ class MainWindow(QMainWindow):
         else:
             p = self.renderer.pl(self.cur_page); keys = {q["key"] for q in self.renderer.placements if p and q["spread"] == p["spread"]}
             ids = [i["id"] for i in self.doc.d["items"] if i["on"].get("p") in keys]
-        self.select(ids)
+        self.select([i for i in ids if not self.doc.item_locked(self.doc.item(i))])
+
+    # ------------------------------------------------------------ règles, repères, grilles
+    def _apply_rulers(self):
+        for w in (self.hruler, self.vruler, self.corner): w.setVisible(self.show_rulers)
+
+    def update_rulers(self, *_):
+        if self.show_rulers:
+            self.hruler.update(); self.vruler.update()
+
+    def rulers_marker(self, x, y):
+        if self.show_rulers:
+            self.hruler.set_marker(x, y); self.vruler.set_marker(x, y)
+
+    def set_view(self, what, on):
+        keys = {"rulers": ("show_rulers", "vue/regles", "a_rulers"), "guides": ("show_guides", "vue/reperes", "a_guides"),
+                "baseline": ("show_baseline", "vue/ligne_de_base", "a_base"), "docgrid": ("show_docgrid", "vue/grille", "a_grid"),
+                "snapgrid": ("snap_grid", "vue/aimanter_grille", "a_snapg")}
+        attr, key, act = keys[what]
+        setattr(self, attr, bool(on)); QSettings("Magouille", "Magouille met en page").setValue(key, bool(on))
+        a = getattr(self, act, None)
+        if a and a.isChecked() != bool(on): a.setChecked(bool(on))
+        if what == "rulers": self._apply_rulers()
+        if what == "guides" and not on: self.sel_guide = None
+        self.canvas.update(); self.update_rulers()
+
+    def add_guide(self, o, x, y):
+        p = self.canvas.pl_at(x, y, False) or self.canvas.pl_at(x, y, True)
+        if not p: return
+        self.commit()
+        on = {"p": p["id"]} if p["kind"] == "page" else {"m": p["m"], "s": p["side"]}
+        g = {"id": uid("g"), "on": on, "o": o, "pos": r2((y - p["y"]) if o == "h" else (x - p["x"]))}
+        self.doc.guides().append(g); self.sel_guide = g["id"]
+        self.msg("Repère posé. Glisse-le pour le déplacer, ramène-le sur la règle (ou Suppr) pour l'enlever.")
+        self.canvas.update()
+
+    def guide_moved(self, orig, out):
+        gs = self.doc.guides(); g = next((g for g in gs if g["id"] == orig["id"]), None)
+        if not g: return
+        new = dict(g); g.update(orig); self.commit()
+        if out:
+            self.doc.d["guides"] = [x for x in gs if x["id"] != g["id"]]; self.sel_guide = None
+        else:
+            g.update(new)
+        self.canvas.update()
+
+    def delete_guide(self):
+        if not self.sel_guide: return False
+        self.commit()
+        self.doc.d["guides"] = [g for g in self.doc.guides() if g["id"] != self.sel_guide]
+        self.sel_guide = None; self.canvas.update(); return True
+
+    def clear_guides(self):
+        if self.renderer.mode == "master":
+            keys = {p["key"] for p in self.renderer.placements}
+        else:
+            p = self.renderer.pl(self.cur_page); keys = {q["key"] for q in self.renderer.placements if p and q["spread"] == p["spread"]}
+        gs = self.doc.guides(); rest = [g for g in gs if placement_key(g) not in keys]
+        if len(rest) == len(gs): self.msg("Pas de repère sur cette planche"); return
+        self.commit(); self.doc.d["guides"] = rest; self.sel_guide = None; self.canvas.update()
+
+    def grid_dialog(self):
+        dlg = GridDialog(self, self.doc)
+        if dlg.exec():
+            self.commit(); self.doc.grid().update(dlg.values())
+            if not (self.show_baseline or self.show_docgrid): self.set_view("baseline", True)
+            self.canvas.update()
+
+    # ------------------------------------------------------------ fond et contour
+    def _sel_items(self):
+        return [self.doc.item(i) for i in self.sel if self.doc.item(i)]
+
+    def _text_target(self):
+        """Textes visés en mode T : (page_text ou None, [story ids])."""
+        if self.page_text: return self.page_text, [self.page_text.sid]
+        sids = []
+        for it in self._sel_items():
+            if it["type"] == "text" and it.get("story") and it["story"] not in sids: sids.append(it["story"])
+        return None, sids
+
+    def _text_color(self, pt, sids):
+        if not sids: return None
+        st = self.doc.d["stories"].get(sids[0])
+        if not st: return None
+        if pt:
+            p, o = pt.caret; t, a = pt.chars(p); at = a[o - 1] if o > 0 and a else (a[0] if a else (False, False, None))
+            k = p
+        else:
+            k = 0; t, a = para_chars(st["paras"][0]["h"]); at = a[0] if a else (False, False, None)
+        cs = self.doc.char_style(at[2]) if at[2] else None
+        if cs and cs.get("color"): return cs["color"]
+        return self.doc.style(st["paras"][k]["s"]).get("color")
+
+    def fs_current(self):
+        if self.fs_mode == "text":
+            pt, sids = self._text_target()
+            if sids: return self._text_color(pt, sids), None
+        its = self._sel_items()
+        if its: return its[0].get("fill"), its[0].get("stroke")
+        return self.def_fill, self.def_stroke
+
+    def fs_set_target(self, t):
+        self.fs_target = t; self.colortools.refresh()
+
+    def fs_set_mode(self, m):
+        self.fs_mode = m; self.colortools.refresh()
+
+    def show_swatches(self):
+        self.tabs.setCurrentIndex(2)
+
+    def _color_char_style(self, sid):
+        if sid is None: return None
+        cid = f"couleur-{sid}"
+        if not self.doc.char_style(cid):
+            sw = self.doc.swatch(sid)
+            self.doc.d["charStyles"].append({"id": cid, "name": f"Couleur {sw['name'] if sw else sid}", "font": None, "weight": None, "ital": None,
+                                             "size": None, "color": sid, "track": None, "caps": None, "under": False})
+        return cid
+
+    def fs_apply(self, sid):
+        if sid: self.fs_last = sid
+        if self.fs_mode == "text":
+            pt, sids = self._text_target()
+            if sids:
+                if self.fs_target == "stroke":
+                    self.msg("Le contour du texte n'existe pas encore : choisis le fond (carré plein) pour colorer le texte"); return
+                if pt:
+                    cid = self._color_char_style(sid)
+                    if not pt.has_sel(): self.msg("Sélectionne du texte, ou la couleur servira pour ce que tu vas taper")
+                    pt.set_char_style(cid)
+                else:
+                    self.commit(); cid = self._color_char_style(sid)
+                    for s in sids:
+                        for para in self.doc.d["stories"][s]["paras"]:
+                            t2, a = para_chars(para["h"]); para["h"] = chars_para(t2, [(x[0], x[1], cid) for x in a])
+                    self.renderer.reflow(set(sids)); self.renderer.invalidate_masters()
+                self.canvas.update(); self.refresh_panels(); return
+        its = self._sel_items()
+        if not its:
+            if self.fs_target == "fill": self.def_fill = sid
+            else: self.def_stroke = sid
+            self.msg("Couleur gardée pour tes prochains rectangles et ellipses"); self.colortools.refresh(); return
+        self.commit()
+        for it in its:
+            it[self.fs_target] = sid
+            if self.fs_target == "stroke" and sid and not it.get("sw"): it["sw"] = 0.5
+        self.canvas.update(); self.refresh_panels()
+
+    def fs_swap(self):
+        its = self._sel_items()
+        if not its:
+            self.def_fill, self.def_stroke = self.def_stroke, self.def_fill; self.colortools.refresh(); return
+        self.commit()
+        for it in its:
+            it["fill"], it["stroke"] = it.get("stroke"), it.get("fill")
+            if it["stroke"] and not it.get("sw"): it["sw"] = 0.5
+        self.canvas.update(); self.refresh_panels()
+
+    def fs_default(self):
+        its = self._sel_items()
+        if not its:
+            self.def_fill, self.def_stroke = None, "noir"; self.colortools.refresh(); return
+        self.commit()
+        for it in its:
+            it["fill"], it["stroke"] = None, "noir"
+            if not it.get("sw"): it["sw"] = 0.5
+        self.canvas.update(); self.refresh_panels()
+
+    # ------------------------------------------------------------ calques
+    def cur_layer(self):
+        if not self.doc.layer(self.active_layer):
+            self.active_layer = self.doc.layers()[-1]["id"]
+        return self.active_layer
+
+    def layer_ready(self):
+        l = self.doc.layer(self.cur_layer())
+        if not l.get("visible", True) or l.get("locked"):
+            self.msg(f"Le calque « {l['name']} » est masqué ou verrouillé : choisis-en un autre dans le panneau Calques"); return False
+        return True
+
+    def layer_set_active(self, lid):
+        self.active_layer = lid; self.layers.refresh()
+
+    def _drop_hidden_sel(self):
+        self.sel = [i for i in self.sel if self.doc.item(i) and not self.doc.item_locked(self.doc.item(i))]
+
+    def layer_add(self):
+        self.commit(); ls = self.doc.layers()
+        n = 1
+        while any(l["name"] == f"Calque {n}" for l in ls): n += 1
+        lid = uid("L"); k = next((i for i, l in enumerate(ls) if l["id"] == self.cur_layer()), len(ls) - 1)
+        ls.insert(k + 1, {"id": lid, "name": f"Calque {n}", "visible": True, "locked": False})
+        self.active_layer = lid; self.refresh(reflow=False)
+
+    def layer_del(self):
+        ls = self.doc.layers()
+        if len(ls) < 2: return
+        l = self.doc.layer(self.cur_layer())
+        ids = [i["id"] for i in self.doc.d["items"] if self.doc.layer_of(i)["id"] == l["id"]]
+        if ids and QMessageBox.question(self, "Supprimer le calque", f"Le calque « {l['name']} » contient {len(ids)} bloc{'s' if len(ids) > 1 else ''}. Les supprimer avec le calque ?") != QMessageBox.Yes:
+            return
+        self.commit()
+        if self.page_text: self.end_page_text()
+        self._remove_items(ids)
+        first = ls[0]["id"]
+        self.doc.d["layers"] = [x for x in ls if x["id"] != l["id"]]
+        if l["id"] == first:  # les blocs sans calque appartenaient au premier
+            nf = self.doc.d["layers"][0]["id"]
+            for it in self.doc.d["items"]:
+                if not it.get("layer"): it["layer"] = nf
+        self.active_layer = None; self._drop_hidden_sel(); self.refresh()
+
+    def layer_move(self, direction):
+        ls = self.doc.layers(); k = next(i for i, l in enumerate(ls) if l["id"] == self.cur_layer())
+        j = k + direction
+        if not 0 <= j < len(ls): return
+        self.commit()
+        first = ls[0]["id"]
+        for it in self.doc.d["items"]:   # on fige le calque implicite avant de changer l'ordre
+            if not it.get("layer"): it["layer"] = first
+        ls[k], ls[j] = ls[j], ls[k]; self.refresh(reflow=False)
+
+    def layer_toggle(self, lid, key):
+        l = self.doc.layer(lid)
+        self.commit(); l[key] = not l.get(key, key == "visible")
+        self._drop_hidden_sel()
+        if self.page_text:
+            fr = [self.doc.item(f) for f in self.doc.d["stories"].get(self.page_text.sid, {}).get("frames", [])]
+            if all(self.doc.item_locked(f) for f in fr if f): self.end_page_text()
+        self.refresh(reflow=False)
+
+    def layer_rename(self, lid, name):
+        name = name.strip()
+        l = self.doc.layer(lid)
+        if not name or name == l["name"]: return
+        self.commit(); l["name"] = name; self.layers.refresh()
+
+    def sel_to_layer(self, lid=None):
+        lid = lid or self.cur_layer()
+        if not self.sel: self.msg("Sélectionne d'abord des blocs"); return
+        self.commit()
+        for i in self.sel: self.doc.item(i)["layer"] = lid
+        self._drop_hidden_sel(); self.refresh(reflow=False)
+
+    def set_spell(self, on):
+        spell.set_enabled(on)
+        if self.cb_spell.isChecked() != on: self.cb_spell.setChecked(on)
+        if self.a_spell.isChecked() != on: self.a_spell.setChecked(on)
+        if on and not spell.available():
+            self.msg("Dictionnaire introuvable : le correcteur ne peut pas souligner les mots.")
+        self.spell_changed()
+
+    def spell_changed(self):
+        self.editor.hl.rehighlight(); self.canvas.update()
 
     def toggle_preview(self):
         self.preview = not self.preview; self.a_prev.setChecked(self.preview); self.canvas.update()
@@ -233,7 +533,9 @@ class MainWindow(QMainWindow):
             if self.link_from: self.cancel_link()
             else: self.select([]); self.set_tool("select")
             return True
-        if k in (Qt.Key_Delete, Qt.Key_Backspace): self.delete_sel(); return True
+        if k in (Qt.Key_Delete, Qt.Key_Backspace):
+            if not self.delete_guide(): self.delete_sel()
+            return True
         if k in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and self.sel:
             d = 5 if mod & Qt.ShiftModifier else 0.5
             if not e.isAutoRepeat(): self.commit()
@@ -244,6 +546,13 @@ class MainWindow(QMainWindow):
                 if k == Qt.Key_Up: it["y"] = r2(it["y"] - d)
                 if k == Qt.Key_Down: it["y"] = r2(it["y"] + d)
             self.canvas.update(); self.props.refresh_geometry(); return True
+        if k == Qt.Key_D: self.fs_default(); return True
+        if k == Qt.Key_X:
+            if mod & Qt.ShiftModifier: self.fs_swap()
+            else: self.fs_set_target("stroke" if self.fs_target == "fill" else "fill")
+            return True
+        if k == Qt.Key_Comma: self.fs_apply(self.fs_last); return True
+        if k == Qt.Key_Slash: self.fs_apply(None); return True
         tools = {Qt.Key_V: "select", Qt.Key_T: "text", Qt.Key_F: "image", Qt.Key_M: "rect", Qt.Key_L: "ellipse"}
         if k in tools: self.set_tool(tools[k]); return True
         if k == Qt.Key_W: self.toggle_preview(); return True
@@ -257,7 +566,7 @@ class MainWindow(QMainWindow):
         old = self.canvas.zoom; vw, vh = self.scroll.viewport().width(), self.scroll.viewport().height()
         cx, cy = (sb.value() + vw / 2) / old, (vb.value() + vh / 2) / old
         self.canvas.zoom = clamp(z, 0.1, 8); self.canvas.resize_board()
-        self.zoom_lbl.setText(f"{round(self.canvas.zoom * 100)} %")
+        self.zoom_lbl.setText(f"{round(self.canvas.zoom * 100)} %"); self.update_rulers()
         if keep:
             sb.setValue(int(cx * self.canvas.zoom - vw / 2)); vb.setValue(int(cy * self.canvas.zoom - vh / 2))
 
@@ -305,6 +614,7 @@ class MainWindow(QMainWindow):
             for it in [it for it in d["items"] if it["on"].get("p") == pid]:
                 if it["type"] == "text": self.doc.remove_frame_from_story(it)
             d["items"] = [it for it in d["items"] if it["on"].get("p") != pid]
+            d["guides"] = [g for g in d.get("guides", []) if g["on"].get("p") != pid]
             d["pages"].pop(i); self.cur_page = d["pages"][min(i, len(d["pages"]) - 1)]["id"]; self.sel = []
         elif op == "up" and i > 0: d["pages"][i - 1], d["pages"][i] = d["pages"][i], d["pages"][i - 1]
         elif op == "down" and i < len(d["pages"]) - 1: d["pages"][i + 1], d["pages"][i] = d["pages"][i], d["pages"][i + 1]
@@ -327,6 +637,7 @@ class MainWindow(QMainWindow):
         for it in [i for i in d["items"] if i["on"].get("m") == mid]:
             if it["type"] == "text": d["stories"].pop(it["story"], None)
         d["items"] = [i for i in d["items"] if i["on"].get("m") != mid]
+        d["guides"] = [g for g in d.get("guides", []) if g["on"].get("m") != mid]
         for p in d["pages"]:
             if p.get("m") == mid: p["m"] = d["masters"][0]["id"]
         self.exit_master()
@@ -336,24 +647,26 @@ class MainWindow(QMainWindow):
         if name and name != m["name"]: self.commit(); m["name"] = name; self.pages.refresh()
 
     def enter_master(self, mid):
-        self.renderer.mode, self.renderer.master, self.sel = "master", mid, []
+        self.renderer.mode, self.renderer.master, self.sel = "master", mid, []; self.sel_guide = None
         self.refresh(); self.scroll.verticalScrollBar().setValue(0)
         self.msg(f"Tu modifies le gabarit {mid}. Clique sur « Retour aux pages » pour revenir.", 6000)
 
     def exit_master(self):
-        self.renderer.mode, self.sel = "pages", []
+        self.renderer.mode, self.sel = "pages", []; self.sel_guide = None
         self.refresh(); self.scroll_to_page(self.cur_page)
 
     # ------------------------------------------------------------ blocs
     def create_item(self, kind, p, box):
+        if not self.layer_ready(): return None
         self.commit()
         it = {"id": uid("i"), "type": kind, "on": {"p": p["id"]} if p["kind"] == "page" else {"m": p["m"], "s": p["side"]},
-              **box, "fill": None, "stroke": None, "sw": 0.5}
+              **box, "fill": None, "stroke": None, "sw": 0.5, "layer": self.cur_layer()}
         if kind == "text":
             sid = uid("s"); self.doc.d["stories"][sid] = {"paras": [{"s": "corps", "h": ""}], "frames": [it["id"]]}
             it["story"], it["inset"] = sid, 0
         if kind == "image": it.update(asset=None, fit="cover", fx=50, fy=50)
-        if kind in ("rect", "ellipse"): it["fill"] = "gris"
+        if kind in ("rect", "ellipse"):
+            it["fill"], it["stroke"] = self.def_fill, self.def_stroke
         self.doc.d["items"].append(it); self.sel = [it["id"]]
         self.set_tool("select"); self.refresh()
         if kind == "text": self.start_page_text(it["story"])
@@ -363,14 +676,17 @@ class MainWindow(QMainWindow):
     def delete_sel(self):
         if not self.sel: return
         self.commit()
-        for iid in self.sel:
+        self._remove_items(self.sel)
+        self.sel = []; self.refresh()
+
+    def _remove_items(self, ids):
+        for iid in list(ids):
             it = self.doc.item(iid)
             if not it: continue
             if it["type"] == "text":
                 sid = it["story"]; self.doc.remove_frame_from_story(it)
                 if sid not in self.doc.d["stories"] and self.editing == sid: self.close_editor(silent=True)
             self.doc.d["items"] = [i for i in self.doc.d["items"] if i["id"] != iid]
-        self.sel = []; self.refresh()
 
     def duplicate(self):
         if not self.sel or self.page_text: return
@@ -436,7 +752,8 @@ class MainWindow(QMainWindow):
             dx = r2(clamp(x - p["x"], 0, d["w"] - 10))
             if abs(dx - mg["l"]) < 10: dx = mg["l"]
             dst = {"id": uid("i"), "type": "text", "on": {"p": p["id"]}, "x": dx, "y": r2(clamp(y - p["y"], 0, d["h"] - 10)),
-                   "w": src["w"], "h": src["h"], "fill": None, "stroke": None, "sw": .5, "inset": src.get("inset", 0), "story": None}
+                   "w": src["w"], "h": src["h"], "fill": None, "stroke": None, "sw": .5, "inset": src.get("inset", 0), "story": None,
+                   "layer": self.doc.layer_of(src)["id"]}
             d["items"].append(dst)
         else:
             if dst["type"] != "text" or "m" in dst["on"]:
@@ -498,6 +815,7 @@ class MainWindow(QMainWindow):
 
     def page_text_caret(self):
         self.props.sync_text_tools()
+        if self.fs_mode == "text": self.colortools.refresh()
         r = self.page_text.caret_rect_board() if self.page_text else None
         if r:
             S = self.canvas.S()
@@ -610,7 +928,7 @@ class MainWindow(QMainWindow):
         w = max(20, min(d["w"] * 0.6, a["w"] / 300 * 25.4)); h = w * a["h"] / a["w"]
         it = {"id": uid("i"), "type": "image", "on": {"p": p["id"]} if p["kind"] == "page" else {"m": p["m"], "s": p["side"]},
               "x": r2(clamp(x - p["x"] - w / 2, -d["bleed"], d["w"])), "y": r2(clamp(y - p["y"] - h / 2, -d["bleed"], d["h"])),
-              "w": r2(w), "h": r2(h), "fill": None, "stroke": None, "sw": .5, "asset": aid, "fit": "contain", "fx": 50, "fy": 50}
+              "w": r2(w), "h": r2(h), "fill": None, "stroke": None, "sw": .5, "asset": aid, "fit": "contain", "fx": 50, "fy": 50, "layer": self.cur_layer()}
         d["items"].append(it); self.sel = [it["id"]]; self.refresh(reflow=False)
 
     def project_json(self):
@@ -648,6 +966,7 @@ class MainWindow(QMainWindow):
         self.renderer.images = {}; self.renderer.mode = "pages"
         self.undo_stack, self.redo_stack = [], []
         self.sel, self.path, self.dirty = [], path, False
+        self.active_layer = None; self.sel_guide = None
         self.cur_page = d["pages"][0]["id"]
         self.refresh(); QTimer.singleShot(0, self.zoom_fit)
 
@@ -680,7 +999,17 @@ class MainWindow(QMainWindow):
     def setup_dialog(self):
         dlg = SetupDialog(self, self.doc.d, is_new=False)
         if dlg.exec():
-            v = dlg.values(); v.pop("pages"); self.commit(); self.doc.d.update(v); self.refresh(); self.zoom_fit()
+            v = dlg.values(); v.pop("pages"); opt = dlg.adapt_options(); self.commit()
+            if opt:
+                from .adapt import adapt
+                adapt(self.doc, v, scale_text=opt["text"])
+            else:
+                self.doc.d.update(v)
+            self.refresh(); self.zoom_fit()
+            if opt:
+                over = [s for s in self.doc.d["stories"].values() if s.get("_over")]
+                self.msg(f"Mise en page adaptée. {len(over)} texte{'s' if len(over) > 1 else ''} en excès : regarde l'onglet Contrôle." if over
+                         else "Mise en page adaptée au nouveau format. Ctrl+Z pour revenir en arrière.", 8000)
 
     def export_dialog(self):
         dlg = ExportDialog(self, self.doc.d)

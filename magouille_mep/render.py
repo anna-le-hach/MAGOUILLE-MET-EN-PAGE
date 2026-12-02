@@ -4,6 +4,7 @@ from PySide6.QtGui import QPainter, QPen, QBrush, QColor, QImage, QPainterPath, 
 from PySide6.QtCore import Qt, QRectF, QPointF
 from .model import MM, placement_key
 from .textflow import flow_story, swatch_qcolor
+from . import spell
 
 GAP = 22  # mm entre les planches
 
@@ -123,6 +124,15 @@ class Renderer:
         if p["kind"] == "page" and p["m"]:
             out += [(it, True) for it in d["items"] if it["on"].get("m") == p["m"] and it["on"].get("s") == p["side"]]
         out += [(it, False) for it in d["items"] if placement_key(it) == p["key"]]
+        out = [o for o in out if self.doc.item_visible(o[0])]
+        return self.doc.by_layer(out, key=lambda o: o[0])
+
+    def guides_for(self, p, own_only=False):
+        """Repères d'une page (les siens, plus ceux de son gabarit)."""
+        gs = self.doc.guides()
+        out = [g for g in gs if placement_key(g) == p["key"]]
+        if not own_only and p["kind"] == "page" and p["m"]:
+            out += [g for g in gs if g["on"].get("m") == p["m"] and g["on"].get("s") == p["side"]]
         return out
 
     def flow_for(self, it, p, from_master=False):
@@ -130,6 +140,31 @@ class Renderer:
         if from_master or "m" in it["on"]:
             return self.master_flow(it, p["num"] if p["kind"] == "page" else None)
         return self.flows.get(it.get("story"))
+
+    @staticmethod
+    def draw_spelling(qp, entries, ins):
+        """Vagues rouges sous les mots inconnus (écran seulement, jamais dans le PDF)."""
+        pen = QPen(QColor(214, 48, 39), 0.7); pen.setCapStyle(Qt.RoundCap)
+        qp.save(); qp.setPen(pen); qp.setBrush(Qt.NoBrush)
+        for e in entries:
+            bad = spell.misspelled(e.layout.text())
+            if not bad: continue
+            for i in e.lines:
+                ln = e.layout.lineAt(i)
+                s0, s1 = ln.textStart(), ln.textStart() + ln.textLength()
+                y = ins + ln.y() + ln.ascent() + 1.3
+                for a, b in bad:
+                    a, b = max(a, s0), min(b, s1)
+                    if b <= a: continue
+                    x0 = ln.cursorToX(a); x1 = ln.cursorToX(b)
+                    x0 = x0[0] if isinstance(x0, tuple) else x0; x1 = x1[0] if isinstance(x1, tuple) else x1
+                    x0, x1 = ins + min(x0, x1), ins + max(x0, x1)
+                    path, x, up, st = QPainterPath(QPointF(x0, y)), x0, True, 1.3
+                    while x < x1:
+                        nx = min(x + st, x1)
+                        path.lineTo(QPointF(nx, y - (0.9 if up else 0))); x, up = nx, not up
+                    qp.drawPath(path)
+        qp.restore()
 
     def draw_item(self, qp, it, ox, oy, p, from_master, screen=True, extra=None):
         """Dessine un bloc. ox, oy : origine de la page en points."""
@@ -171,6 +206,8 @@ class Renderer:
                 for e in fl.frames.get(it["id"], []):
                     for i in e.lines:
                         e.layout.lineAt(i).draw(qp, org)
+                if screen and spell.enabled():
+                    self.draw_spelling(qp, fl.frames.get(it["id"], []), ins)
         if it.get("stroke") and it.get("sw", 0) > 0:
             qp.setBrush(Qt.NoBrush)
             pen = QPen(swatch_qcolor(self.doc, it["stroke"]), it["sw"]); pen.setJoinStyle(Qt.MiterJoin)

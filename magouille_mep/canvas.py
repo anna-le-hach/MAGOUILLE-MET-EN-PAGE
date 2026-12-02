@@ -1,5 +1,5 @@
 """Table de montage : affichage des pages et interactions à la souris."""
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QWidget, QMenu
 from PySide6.QtGui import QPainter, QPen, QColor, QBrush, QFont, QCursor, QPolygonF, QTransform
 import math
 from PySide6.QtCore import Qt, QRectF, QPointF, Signal
@@ -8,6 +8,8 @@ from .render import item_xf, item_bounds
 
 PX_MM = 96 / 25.4
 C_MARGIN, C_COL, C_BLEED, C_SEL = QColor(212, 60, 196), QColor(138, 92, 240), QColor(227, 51, 51), QColor(58, 111, 240)
+C_GUIDE, C_GUIDE_SEL, C_GUIDE_M = QColor(0, 168, 214), QColor(0, 96, 160), QColor(0, 168, 214, 120)
+C_BASE, C_GRID, C_GRID_SUB = QColor(80, 160, 230, 70), QColor(0, 0, 0, 34), QColor(0, 0, 0, 14)
 HANDLES = [(0, 0), (.5, 0), (1, 0), (1, .5), (1, 1), (.5, 1), (0, 1), (0, .5)]
 CURSORS = {(0, 0): Qt.SizeFDiagCursor, (1, 1): Qt.SizeFDiagCursor, (1, 0): Qt.SizeBDiagCursor, (0, 1): Qt.SizeBDiagCursor,
            (.5, 0): Qt.SizeVerCursor, (.5, 1): Qt.SizeVerCursor, (0, .5): Qt.SizeHorCursor, (1, .5): Qt.SizeHorCursor}
@@ -25,6 +27,8 @@ class Canvas(QWidget):
         self.win = win
         self.zoom = 1.0
         self.drag = None
+        self.last_board = None        # dernière position de la souris sur la table (mm)
+        self.guide_ghost = None       # repère en train d'être tiré depuis une règle
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAcceptDrops(True)
@@ -78,7 +82,8 @@ class Canvas(QWidget):
         inv, _ = t.inverted(); q = inv.map(QPointF(x, y)); return q.x(), q.y()
 
     def item_at(self, x, y):
-        for it in reversed(self.D.d["items"]):
+        for it in reversed(self.D.by_layer(self.D.d["items"])):
+            if self.D.item_locked(it): continue
             l = self.local(it, x, y)
             if l and -.5 <= l[0] <= it["w"] + .5 and -.5 <= l[1] <= it["h"] + .5:
                 return it
@@ -104,6 +109,8 @@ class Canvas(QWidget):
             # ombre + page
             qp.fillRect(QRectF(ox + hair, oy + 2 * hair, w, h), QColor(0, 0, 0, 40))
             qp.fillRect(QRectF(ox, oy, w, h), Qt.white)
+            if not preview:
+                self.paint_grids(qp, p, ox, oy, w, h, hair)
             qp.save()
             if preview:
                 qp.setClipRect(QRectF(ox, oy, w, h))
@@ -130,6 +137,15 @@ class Canvas(QWidget):
                 r = 0 if (d["facing"] and p["side"] == "L") else bl
                 qp.setPen(QPen(QColor(227, 51, 51, 150), hair))
                 qp.drawRect(QRectF(ox - l, oy - bl, w + l + r, h + 2 * bl))
+            # repères
+            if win.show_guides:
+                for g in self.R.guides_for(p):
+                    own = placement_key(g) == p["key"]
+                    col = C_GUIDE_SEL if g["id"] == win.sel_guide else (C_GUIDE if own else C_GUIDE_M)
+                    qp.setPen(QPen(col, hair * (1.6 if g["id"] == win.sel_guide else 1)))
+                    v = g["pos"] * MM
+                    if g["o"] == "h": qp.drawLine(QPointF(ox - 6 * MM, oy + v), QPointF(ox + w + 6 * MM, oy + v))
+                    else: qp.drawLine(QPointF(ox + v, oy - 6 * MM), QPointF(ox + v, oy + h + 6 * MM))
             # contours des blocs
             for it, fm in self.R.items_for(p):
                 pen = QPen(QColor(0, 0, 0, 40) if fm else QColor(58, 111, 240, 80), hair)
@@ -153,7 +169,31 @@ class Canvas(QWidget):
             qp.drawText(QRectF(ox, oy + h + 4 * MM / 1, w, 14 * hair), Qt.AlignHCenter | Qt.AlignTop, label)
         if not preview:
             self.paint_overlay(qp, hair)
+        if self.guide_ghost:
+            o, gx, gy = self.guide_ghost
+            pen = QPen(C_GUIDE, hair); pen.setStyle(Qt.DashLine); qp.setPen(pen)
+            W, H = self.R.board_size()
+            if o == "h": qp.drawLine(QPointF(0, gy * MM), QPointF(W * MM, gy * MM))
+            else: qp.drawLine(QPointF(gx * MM, 0), QPointF(gx * MM, H * MM))
         qp.end()
+
+    def paint_grids(self, qp, p, ox, oy, w, h, hair):
+        win = self.win; g = self.D.grid(); k = self.S() / MM
+        if win.show_docgrid and g["step"] > 0:
+            step = g["step"] * MM; sub = max(1, int(g["sub"])); ss = step / sub
+            if ss * k >= 4:
+                n = 0; v = ss
+                while v < max(w, h) - 0.01:
+                    major = (n + 1) % sub == 0
+                    qp.setPen(QPen(C_GRID if major else C_GRID_SUB, hair))
+                    if v < w: qp.drawLine(QPointF(ox + v, oy), QPointF(ox + v, oy + h))
+                    if v < h: qp.drawLine(QPointF(ox, oy + v), QPointF(ox + w, oy + v))
+                    v += ss; n += 1
+        if win.show_baseline and g["base"] > 0 and g["base"] * k >= 3:
+            qp.setPen(QPen(C_BASE, hair))
+            y = g["start"] * MM
+            while y <= h + 0.01:
+                qp.drawLine(QPointF(ox, oy + y), QPointF(ox + w, oy + y)); y += g["base"]
 
     def handle_pts(self, it):
         """Poignées (mm, table) : redimensionnement + rotation."""
@@ -247,7 +287,31 @@ class Canvas(QWidget):
             if it["id"] not in excl and placement_key(it) == p["key"]:
                 bb = item_bounds(it)
                 xs += [bb.left(), bb.right(), bb.center().x()]; ys += [bb.top(), bb.bottom(), bb.center().y()]
+        win = self.win
+        if win.show_guides:
+            for g in self.R.guides_for(p):
+                (ys if g["o"] == "h" else xs).append(g["pos"])
+        if win.snap_grid:
+            g = self.D.grid()
+            if win.show_docgrid and g["step"] > 0:
+                ss = g["step"] / max(1, int(g["sub"]))
+                xs += [k * ss for k in range(int(d["w"] / ss) + 1)]; ys += [k * ss for k in range(int(d["h"] / ss) + 1)]
+            if win.show_baseline and g["base"] > 0:
+                b = g["base"] / MM; y = g["start"]
+                while y <= d["h"]: ys.append(y); y += b
         return xs, ys
+
+    def guide_at(self, x, y):
+        """Repère (de la page, pas du gabarit) sous la souris."""
+        if not self.win.show_guides or self.win.preview: return None
+        d = self.D.d; tol = 4 / self.S()
+        for p in self.R.placements:
+            if not (p["x"] - 8 <= x <= p["x"] + d["w"] + 8 and p["y"] - 8 <= y <= p["y"] + d["h"] + 8): continue
+            for g in self.R.guides_for(p, own_only=True):
+                v = (p["y"] if g["o"] == "h" else p["x"]) + g["pos"]
+                if abs((y if g["o"] == "h" else x) - v) <= tol:
+                    return g, p
+        return None
 
     @staticmethod
     def snap(vals, targets, th):
@@ -262,6 +326,8 @@ class Canvas(QWidget):
     # ---------- souris ----------
     def mousePressEvent(self, e):
         self.setFocus()
+        if e.button() == Qt.RightButton:
+            self.spell_menu(e); return
         if e.button() != Qt.LeftButton:
             return
         win = self.win
@@ -276,6 +342,14 @@ class Canvas(QWidget):
             win.end_page_text()
         if win.link_from:
             win.finish_link(x, y, self.item_at(x, y)); return
+        if win.tool == "select" and not self.handle_at(x, y):
+            ga = self.guide_at(x, y)
+            if ga:
+                g, p = ga
+                win.select([]); win.sel_guide = g["id"]
+                self.drag = dict(kind="guide", id=g["id"], orig=dict(g), pl=p, moved=False, start=(x, y)); self.update(); return
+        if win.sel_guide:
+            win.sel_guide = None; self.update()
         port = self.port_at(x, y)
         if port == "out":
             win.start_link(); return
@@ -309,12 +383,54 @@ class Canvas(QWidget):
         if p:
             self.drag = dict(kind="create", pl=p, start=(x, y), cur=(x, y), moved=False)
 
+    def spell_menu(self, e):
+        """Clic droit sur un mot souligné : suggestions, ajouter au dictionnaire, ignorer."""
+        from . import spell
+        if not spell.enabled() or self.win.preview: return
+        win = self.win
+        x, y = self.to_mm(e.position())
+        pt = win.page_text
+        pos = pt.hit(x, y) if pt else None
+        if pos is None:
+            hit = self.item_at(x, y)
+            if not hit or hit["type"] != "text" or not hit.get("story"): return
+            if win.renderer.mode == "pages" and "m" in hit["on"]: return
+            win.select([hit["id"]]); win.start_page_text(hit["story"], (x, y))
+            pt = win.page_text
+            pos = pt.hit(x, y) if pt else None
+            if pos is None: return
+        p, o = pos
+        t = pt.chars(p)[0]
+        rng = spell.word_at(t, o)
+        if not rng: return
+        a, b = rng; word = t[a:b]
+        m = QMenu(self)
+        sugg = spell.suggest(word)
+        for s in sugg:
+            m.addAction(s, lambda s=s: self._spell_replace(pt, p, a, b, s))
+        if not sugg:
+            m.addAction("Pas de suggestion").setEnabled(False)
+        m.addSeparator()
+        m.addAction(f"Ajouter « {word} » au dictionnaire", lambda: (spell.add_word(word), win.spell_changed()))
+        m.addAction("Ignorer pour cette fois", lambda: (spell.ignore(word), win.spell_changed()))
+        m.exec(e.globalPosition().toPoint())
+
+    def _spell_replace(self, pt, p, a, b, s):
+        pt.anchor, pt.caret = (p, a), (p, b)
+        pt.insert(s)
+        self.update()
+
     def mouseMoveEvent(self, e):
         x, y = self.to_mm(e.position())
+        self.last_board = (x, y)
         p = self.pl_at(x, y, False)
         self.posChanged.emit(f"x {x - p['x']:.1f} mm · y {y - p['y']:.1f} mm" if p else "")
         win = self.win
+        win.rulers_marker(x, y)
         if not self.drag:
+            ga = self.guide_at(x, y) if win.tool == "select" and not self.handle_at(x, y) else None
+            if ga and not win.page_text:
+                self.setCursor(Qt.SplitVCursor if ga[0]["o"] == "h" else Qt.SplitHCursor); return
             hnd = self.handle_at(x, y)
             if win.link_from: self.setCursor(Qt.PointingHandCursor)
             elif hnd == "rot": self.setCursor(Qt.CrossCursor)
@@ -328,6 +444,13 @@ class Canvas(QWidget):
             else: self.setCursor(Qt.ArrowCursor)
             return
         dr = self.drag
+        if dr["kind"] == "guide":
+            g = next((g for g in self.D.guides() if g["id"] == dr["id"]), None)
+            if g:
+                p = dr["pl"]; dr["moved"] = True
+                g["pos"] = r2((y - p["y"]) if g["o"] == "h" else (x - p["x"]))
+                self.guide_out = not win.scroll.viewport().rect().contains(win.scroll.viewport().mapFromGlobal(e.globalPosition().toPoint()))
+            self.update(); return
         if dr["kind"] == "textsel":
             pt = win.page_text
             if pt:
@@ -415,6 +538,9 @@ class Canvas(QWidget):
         if not dr:
             return
         win = self.win
+        if dr["kind"] == "guide":
+            if dr["moved"]: win.guide_moved(dr["orig"], getattr(self, "guide_out", False))
+            self.guide_out = False; return
         if dr["kind"] == "textsel":
             win.page_text_caret(); return
         if dr["kind"] == "move" and dr["moved"]:

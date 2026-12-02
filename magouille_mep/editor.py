@@ -1,9 +1,10 @@
 """Éditeur de texte : un paragraphe = un bloc Qt, le style est rangé dans le format du bloc."""
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QTextEdit, QComboBox, QPushButton, QLabel, QFileDialog
-from PySide6.QtGui import QTextCursor, QTextBlockFormat, QTextCharFormat, QFont, QTextFormat, QColor
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QTextEdit, QComboBox, QPushButton, QLabel, QFileDialog, QMenu
+from PySide6.QtGui import QTextCursor, QTextBlockFormat, QTextCharFormat, QFont, QTextFormat, QColor, QSyntaxHighlighter
 from PySide6.QtCore import Qt, QTimer, Signal
 from .model import para_chars, chars_para, FAUX_TEXTE
 from .textflow import swatch_qcolor
+from . import spell
 
 P_STYLE = QTextFormat.UserProperty + 1
 P_B = QTextFormat.UserProperty + 2
@@ -11,10 +12,49 @@ P_I = QTextFormat.UserProperty + 3
 P_CS = QTextFormat.UserProperty + 4
 
 
+class _SpellHL(QSyntaxHighlighter):
+    """Vague rouge sous les mots inconnus dans l'éditeur de texte."""
+    def highlightBlock(self, text):
+        if not spell.enabled(): return
+        f = QTextCharFormat(); f.setUnderlineStyle(QTextCharFormat.SpellCheckUnderline); f.setUnderlineColor(QColor(214, 48, 39))
+        for a, b in spell.misspelled(text):
+            self.setFormat(a, b - a, f)
+
+
 class _Edit(QTextEdit):
     def insertFromMimeData(self, src):
         if src.hasText():
             self.textCursor().insertText(src.text().replace("\r", ""))
+
+    def contextMenuEvent(self, e):
+        std = self.createStandardContextMenu()
+        c = self.cursorForPosition(e.pos())
+        blk = c.block(); t = blk.text()
+        rng = spell.word_at(t, c.positionInBlock()) if spell.enabled() else None
+        if not rng:
+            std.exec(e.globalPos()); return
+        a, b = rng; word = t[a:b]
+        m = QMenu(self)
+        sugg = spell.suggest(word)
+        for s in sugg:
+            m.addAction(s, lambda s=s: self._replace(blk, a, b, s))
+        if not sugg:
+            m.addAction("Pas de suggestion").setEnabled(False)
+        m.addSeparator()
+        m.addAction(f"Ajouter « {word} » au dictionnaire", lambda: self._refresh(spell.add_word(word)))
+        m.addAction("Ignorer pour cette fois", lambda: self._refresh(spell.ignore(word)))
+        m.addSeparator()
+        for act in std.actions():
+            m.addAction(act)
+        m.exec(e.globalPos())
+
+    def _replace(self, blk, a, b, s):
+        c = QTextCursor(blk); c.setPosition(blk.position() + a); c.setPosition(blk.position() + b, QTextCursor.KeepAnchor)
+        c.insertText(s)
+
+    def _refresh(self, _=None):
+        w = self.window()
+        if hasattr(w, "spell_changed"): w.spell_changed()
 
 
 class StoryEditor(QWidget):
@@ -45,6 +85,7 @@ class StoryEditor(QWidget):
         lay.addLayout(bar)
         self.ed = _Edit(); self.ed.setAcceptRichText(False)
         self.ed.document().setDocumentMargin(12)
+        self.hl = _SpellHL(self.ed.document())
         lay.addWidget(self.ed, 1)
         foot = QLabel("Entrée = nouveau paragraphe · Maj+Entrée = retour à la ligne · le style s'applique aux paragraphes sélectionnés")
         foot.setWordWrap(True); foot.setStyleSheet("color:#7a766e;font-size:11px"); lay.addWidget(foot)

@@ -66,6 +66,47 @@ class Doc:
         d.setdefault("customFonts", [])
         d.setdefault("charStyles", default_char_styles())
 
+    # calques (du dessous vers le dessus)
+    def layers(self):
+        ls = self.d.get("layers")
+        if not ls:
+            ls = self.d["layers"] = [{"id": "L1", "name": "Calque 1", "visible": True, "locked": False}]
+        return ls
+
+    def layer(self, lid):
+        for l in self.layers():
+            if l["id"] == lid:
+                return l
+        return None
+
+    def layer_of(self, it):
+        return self.layer(it.get("layer")) or self.layers()[0]
+
+    def item_visible(self, it):
+        return self.layer_of(it).get("visible", True)
+
+    def item_locked(self, it):
+        l = self.layer_of(it)
+        return bool(l.get("locked")) or not l.get("visible", True)
+
+    def by_layer(self, items, key=lambda x: x):
+        """Trie (sans casser l'ordre à l'intérieur d'un calque) du calque du dessous vers celui du dessus."""
+        ls = self.layers(); first = ls[0]["id"]
+        rank = {l["id"]: k for k, l in enumerate(ls)}
+        return sorted(items, key=lambda x: rank.get(key(x).get("layer") or first, 0))
+
+    # repères et grilles
+    def guides(self):
+        return self.d.setdefault("guides", [])
+
+    def grid(self):
+        g = self.d.setdefault("grid", {})
+        g.setdefault("base", 14.0)                          # pas de la grille de ligne de base, en points
+        g.setdefault("start", self.d["margins"]["t"])     # départ depuis le haut de la page, en mm
+        g.setdefault("step", 5.0)                           # pas de la grille du document, en mm
+        g.setdefault("sub", 1)                              # subdivisions
+        return g
+
     # accès
     def style(self, sid):
         for s in self.d["styles"]:

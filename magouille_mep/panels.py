@@ -1,7 +1,7 @@
-"""Panneaux : pages, propriétés, styles, nuancier, contrôle."""
+"""Panneaux : pages, calques, propriétés, styles, nuancier, contrôle."""
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QComboBox, QDoubleSpinBox,
                                QSpinBox, QLineEdit, QCheckBox, QListWidget, QListWidgetItem, QSlider, QButtonGroup, QScrollArea,
-                               QFrame, QColorDialog, QSizePolicy)
+                               QFrame, QColorDialog, QSizePolicy, QToolButton, QInputDialog)
 from PySide6.QtGui import QColor, QPixmap, QIcon, QFont, QPainter
 from PySide6.QtCore import Qt, Signal, QSize
 from . import fonts
@@ -128,6 +128,65 @@ class PagesPanel(QWidget):
         self.props.addLayout(row(b1, b2, b3, b4))
         n = len(d["pages"])
         self.props.addWidget(hint(f"{n} pages" + (" · pour une piqûre à cheval, vise un multiple de 4" if d["facing"] and n % 4 else "")))
+
+
+# ---------------------------------------------------------------- Calques
+class LayersPanel(QWidget):
+    """Calques : le plus haut dans la liste passe devant. Œil = visible, cadenas = verrouillé."""
+    def __init__(self, win):
+        super().__init__(); self.win = win
+        lay = QVBoxLayout(self); lay.setContentsMargins(8, 4, 8, 8)
+        hd = QHBoxLayout(); hd.addWidget(hint("Le calque du haut passe devant")); hd.addStretch()
+        b = QPushButton("+"); b.setFixedWidth(26); b.setToolTip("Nouveau calque au-dessus du calque actif"); b.clicked.connect(win.layer_add); hd.addWidget(b)
+        lay.addLayout(hd)
+        self.list = QListWidget(); self.list.setMinimumHeight(70)
+        self.list.itemClicked.connect(lambda it: win.layer_set_active(it.data(Qt.UserRole)))
+        self.list.itemDoubleClicked.connect(self.rename)
+        lay.addWidget(self.list, 1)
+        self.b_up, self.b_dn, self.b_sel, self.b_del = QPushButton("↑"), QPushButton("↓"), QPushButton("Y mettre la sélection"), QPushButton("Supprimer")
+        self.b_up.setToolTip("Monter le calque (passe devant)"); self.b_dn.setToolTip("Descendre le calque (passe derrière)")
+        self.b_sel.setToolTip("Range les blocs sélectionnés dans le calque actif")
+        for b in (self.b_up, self.b_dn): b.setFixedWidth(30)
+        self.b_up.clicked.connect(lambda: win.layer_move(1)); self.b_dn.clicked.connect(lambda: win.layer_move(-1))
+        self.b_sel.clicked.connect(lambda: win.sel_to_layer()); self.b_del.clicked.connect(win.layer_del)
+        lay.addLayout(row(self.b_up, self.b_dn, self.b_sel, self.b_del))
+
+    def _row(self, l, n, has_sel):
+        w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(4, 1, 4, 1); h.setSpacing(4)
+        eye = QToolButton(); eye.setText("👁" if l.get("visible", True) else "–"); eye.setAutoRaise(True); eye.setFixedWidth(26)
+        eye.setToolTip("Afficher ou masquer (un calque masqué n'est pas exporté dans le PDF)")
+        eye.clicked.connect(lambda: self.win.layer_toggle(l["id"], "visible"))
+        lock = QToolButton(); lock.setText("🔒" if l.get("locked") else ""); lock.setAutoRaise(True); lock.setFixedWidth(26)
+        lock.setToolTip("Verrouiller : les blocs ne peuvent plus être sélectionnés ni déplacés")
+        lock.clicked.connect(lambda: self.win.layer_toggle(l["id"], "locked"))
+        name = QLabel(("● " if has_sel else "") + l["name"])
+        if not l.get("visible", True): name.setStyleSheet(MUTED)
+        cnt = QLabel(str(n)); cnt.setStyleSheet(MUTED + ";font-size:11px")
+        for x in (eye, lock, name): h.addWidget(x)
+        h.addStretch(); h.addWidget(cnt)
+        return w
+
+    def refresh(self):
+        win, D = self.win, self.win.doc
+        cur = win.cur_layer(); ls = D.layers()
+        counts = {l["id"]: 0 for l in ls}; sel_layers = set()
+        for it in D.d["items"]:
+            lid = D.layer_of(it)["id"]; counts[lid] = counts.get(lid, 0) + 1
+            if it["id"] in win.sel: sel_layers.add(lid)
+        self.list.clear()
+        for l in reversed(ls):   # le calque du dessus en haut de la liste
+            it = QListWidgetItem(); it.setData(Qt.UserRole, l["id"]); it.setSizeHint(QSize(0, 30))
+            it.setToolTip("Double-clic pour renommer"); self.list.addItem(it)
+            self.list.setItemWidget(it, self._row(l, counts.get(l["id"], 0), l["id"] in sel_layers))
+            if l["id"] == cur: it.setSelected(True); self.list.setCurrentItem(it)
+        k = next(i for i, l in enumerate(ls) if l["id"] == cur)
+        self.b_up.setEnabled(k < len(ls) - 1); self.b_dn.setEnabled(k > 0)
+        self.b_del.setEnabled(len(ls) > 1); self.b_sel.setEnabled(bool(win.sel))
+
+    def rename(self, it):
+        lid = it.data(Qt.UserRole); l = self.win.doc.layer(lid)
+        name, ok = QInputDialog.getText(self, "Renommer le calque", "Nom du calque", text=l["name"])
+        if ok: self.win.layer_rename(lid, name)
 
 
 # ---------------------------------------------------------------- Propriétés
